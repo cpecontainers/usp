@@ -29,6 +29,7 @@ static SCHEMA: Schema = Schema {
         Param { name: "Count", ty: usp::UNSIGNED_INT, writable: false },
     ],
     events: &[("Tick!", &["Count"])],
+    tables: &[],
 };
 
 struct State { interval: u64, count: u64 }
@@ -54,9 +55,11 @@ service.event("Tick!", &[("Count", "1".to_string())]);
 The Service runs on a thread of its own, connects when the Broker's
 socket appears and registers again whenever the Broker restarts.
 
-It serves one object of parameters and events. It has no tables, no
-commands and no search expressions, and it does not notify value
-changes.
+It serves one object of parameters and events, and read-only tables
+under it: give the schema a `Table` and the model's `rows` returns each
+row with its instance number. A row keeps its number for as long as it
+exists. Nothing is creatable, there are no commands and no search
+expressions, and value changes are not notified.
 
 ## A client: the app reads or changes the gateway's data model
 
