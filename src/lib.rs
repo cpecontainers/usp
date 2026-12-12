@@ -5,7 +5,8 @@
 //! A gateway's USP Broker listens on two sockets, and an app uses one or
 //! both:
 //!
-//! - [`service`]: the app has objects of its own. It registers them on
+//! - [`service`]: the app has objects of its own: one object, with read-only
+//!   tables under it. It registers them on
 //!   the Broker's controller socket, and Controllers then reach them
 //!   through the gateway's agent.
 //! - [`client`]: the app reads or changes the gateway's data model. It
