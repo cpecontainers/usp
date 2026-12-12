@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/cpecontainers/usp/compare/v0.1.0...v0.2.0) (2026-12-12)
+
+
+### Added
+
+* read-only tables under a Service's object ([#3](https://github.com/cpecontainers/usp/issues/3)) ([83b1e1b](https://github.com/cpecontainers/usp/commit/83b1e1b0241005d5b47a21c129d610f88fd17150))
+
 ## 0.1.0 (2026-12-11)
 
 
