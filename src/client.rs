@@ -25,6 +25,7 @@ pub const AGENT_SOCKETS: [&str; 2] = [
 const ERROR: u64 = 0;
 const GET: u64 = 1;
 const SET: u64 = 4;
+const OPERATE: u64 = 6;
 const ADD: u64 = 8;
 const DELETE: u64 = 10;
 
@@ -251,6 +252,40 @@ impl Client {
     }
 }
 
+impl Client {
+    /// Runs a command, such as `Device.DHCPv4.Client.1.Renew()`, waits for
+    /// its result and returns its output arguments. A command the gateway
+    /// runs asynchronously returns no arguments here: only that it started.
+    pub fn operate(
+        &mut self,
+        command: &str,
+        args: &[(&str, &str)],
+    ) -> Result<Vec<(String, String)>, Error> {
+        let key = format!("{}-{}", self.endpoint, self.next_id);
+        let resp = self.call(OPERATE, |r| {
+            r.msg(7, |o| {
+                o.str(1, command).str(2, &key).bool(3, true);
+                for (k, v) in args {
+                    o.entry(4, k, v);
+                }
+            });
+        })?;
+        let resp = pb::fields(&resp)?;
+        let body = pb::fields(pb::get(&resp, 7).ok_or(Error::Malformed)?.bytes())?;
+        let result = pb::fields(pb::get(&body, 1).ok_or(Error::Malformed)?.bytes())?;
+        if let Some(f) = pb::get(&result, 4) {
+            return Err(failure(&pb::fields(f.bytes())?));
+        }
+        Ok(match pb::get(&result, 3) {
+            Some(out) => pb::map(&pb::fields(out.bytes())?, 1)
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            None => Vec::new(),
+        })
+    }
+}
+
 /// An object path and its parameter settings, as Set and Add carry them.
 fn settings(w: &mut Writer, object: &str, params: &[(&str, &str)]) {
     w.str(1, object);
@@ -446,6 +481,48 @@ mod tests {
             c.delete(&["Device.X.1."]),
             Err(Error::Usp { code: 7000, .. })
         ));
+    }
+
+    #[test]
+    fn operate_runs_a_command_and_returns_its_output() {
+        let mut c = broker(|ty, request| {
+            assert_eq!(ty, OPERATE);
+            let op =
+                pb::fields(pb::get(&pb::fields(request).unwrap(), 7).unwrap().bytes()).unwrap();
+            assert_eq!(
+                pb::get(&op, 1).unwrap().str(),
+                "Device.DHCPv4.Client.1.Renew()"
+            );
+            assert_eq!(pb::get(&op, 3).unwrap().uint(), 1);
+            let body = response(7, |o| {
+                o.msg(1, |res| {
+                    res.str(1, "Device.DHCPv4.Client.1.Renew()").msg(3, |out| {
+                        out.entry(1, "Status", "Done");
+                    });
+                });
+            });
+            (OPERATE + 1, body)
+        });
+        let out = c.operate("Device.DHCPv4.Client.1.Renew()", &[]).unwrap();
+        assert_eq!(out, [("Status".to_string(), "Done".to_string())]);
+    }
+
+    #[test]
+    fn a_failed_command_is_an_error_with_its_code() {
+        let mut c = broker(|_, _| {
+            let body = response(7, |o| {
+                o.msg(1, |res| {
+                    res.str(1, "Device.DHCPv4.Client.1.Renew()").msg(4, |f| {
+                        f.fixed32(1, 7022).str(2, "command failure");
+                    });
+                });
+            });
+            (OPERATE + 1, body)
+        });
+        match c.operate("Device.DHCPv4.Client.1.Renew()", &[]) {
+            Err(Error::Usp { code, .. }) => assert_eq!(code, 7022),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

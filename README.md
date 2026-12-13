@@ -77,9 +77,12 @@ for found in gateway.get(&["Device.DeviceInfo.ModelName", "Device.Hosts.Host.*.H
 }
 let row = gateway.add("Device.Hosts.AccessControl.", &[("PhysAddress", "02:00:00:00:00:01")])?;
 gateway.delete(&[&row])?;
+gateway.operate("Device.DHCPv4.Client.1.Renew()", &[])?;
 ```
 
-`get`, `set`, `add` and `delete`, one request at a time. What a client
+`get`, `set`, `add`, `delete` and `operate`, one request at a time.
+`operate` waits for the command's result; for a command the gateway runs
+asynchronously that is only that it started. What a client
 may read or write is the gateway's decision, so a path can come back
 refused: a Get reports that per path, the others as an error with the
 USP code.
@@ -100,7 +103,7 @@ Not on crates.io. Depend on a tag:
 
 ```toml
 [dependencies]
-usp = { git = "https://github.com/cpecontainers/usp", tag = "v0.1.0" }
+usp = { git = "https://github.com/cpecontainers/usp", tag = "v0.3.0" }
 ```
 
 ## Where it has run
@@ -115,6 +118,11 @@ Against obuspa as the Broker, in the
 - The client, on prplOS 5.2.1: Get, and Add, Set and Delete of a row
   of `Device.Hosts.AccessControl.`, with a bad value refused as 7012 and
   an unknown path as 7026.
+- The client's `operate`, in
+  [app-sample-ipoe-health](https://github.com/cpecontainers/app-sample-ipoe-health),
+  on RDK-B 2026Q1: `Device.DHCPv4.Client.1.Renew()` refused as not in
+  that firmware's schema, returned as an error, and the app's fallback
+  Set of the older `Renew` parameter accepted.
 
 Nothing here has run against another Broker.
 
