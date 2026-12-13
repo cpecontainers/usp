@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/cpecontainers/usp/compare/v0.2.0...v0.3.0) (2026-12-13)
+
+
+### Added
+
+* **client:** run a command with operate ([#5](https://github.com/cpecontainers/usp/issues/5)) ([28328ee](https://github.com/cpecontainers/usp/commit/28328ee0b22228f4a3009906c6ee9cf57c7b51bd))
+
 ## [0.2.0](https://github.com/cpecontainers/usp/compare/v0.1.0...v0.2.0) (2026-12-12)
 
 
