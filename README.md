@@ -2,7 +2,7 @@
 
 TR-369 USP for an app that runs on a broadband gateway: a small Rust
 library that talks to the gateway's USP Broker over its Unix domain
-sockets. No dependencies, no generated code, about 1,500 lines.
+sockets. No dependencies, no generated code, about 2,300 lines.
 
 It exists so that an app of a few hundred kilobytes can take part in a
 gateway's data model. A generated protobuf codec and an async runtime
@@ -58,8 +58,66 @@ socket appears and registers again whenever the Broker restarts.
 It serves one object of parameters and events, and read-only tables
 under it: give the schema a `Table` and the model's `rows` returns each
 row with its instance number. A row keeps its number for as long as it
-exists. Nothing is creatable, there are no commands and no search
-expressions, and value changes are not notified.
+exists.
+
+## A Service with a tree: tables Controllers add rows to
+
+For more than one object, such as a standard object with tables in
+tables, the app gives the Service a `Tree`: a data model held in
+memory, built from a schema that names every object by its path with
+`{i}` for instance numbers.
+
+```rust
+use std::sync::{Arc, Mutex};
+use usp::tree::{obj, p, Access, Obj, Tree};
+
+static SCHEMA: &[Obj] = &[
+    obj("Device.LMAP.", false, &[]),
+    Obj {
+        keys: &["Alias", "Name"],
+        ..obj("Device.LMAP.Event.{i}.", true, &[
+            p("Alias", usp::STRING, Access::ReadWrite),
+            p("Name", usp::STRING, Access::ReadWrite),
+        ])
+    },
+    obj("Device.LMAP.Event.{i}.PeriodicTimer.", false, &[
+        p("Interval", usp::UNSIGNED_INT, Access::ReadWrite),
+    ]),
+    obj("Device.LMAP.Report.{i}.", false, &[
+        p("ReportDate", usp::DATE_TIME, Access::ReadOnly),
+    ]),
+];
+
+let tree = Arc::new(Mutex::new(Tree::new(SCHEMA)));
+let service = usp::service::start_tree("os::my-app", "Device.LMAP.", "urn:example", tree.clone(), None);
+// ... when the app has something to report:
+let row = tree.lock().unwrap().add("Device.LMAP.Report.", &[("ReportDate", "2026-12-14T01:00:00Z")]);
+if let Some(row) = row {
+    service.created(&row);
+}
+```
+
+Controllers add rows to a table marked creatable, set their writable
+parameters and delete them. The tree checks each change against the
+schema: the parameter exists and is writable, the value fits its type
+and enumeration, unique keys stay unique, and `Alias` is given a value
+when none is set. The app adds its own checks across parameters with
+`Tree::rules`. A change is kept only when every check passes, so a Set
+or an Add lands whole or not at all. Instance numbers are never reused,
+deleting a row deletes everything under it, and each table's
+`NumberOfEntries` is counted for the object above it.
+
+The app reads and writes the tree by path, and may write what a
+Controller may not: read-only parameters and rows of read-only tables.
+`Tree::generation` changes with every change a Controller makes.
+
+Controllers subscribed to ObjectCreation or ObjectDeletion on a table
+are notified when a Controller adds or deletes a row, and when the app
+calls `created` or `deleted`. Either kind of Service sends events with
+`event`, or `event_at` for an object other than the one registered.
+
+Neither kind has commands or search expressions beyond `*`, and value
+changes are not notified.
 
 ## A client: the app reads or changes the gateway's data model
 
@@ -103,7 +161,7 @@ Not on crates.io. Depend on a tag:
 
 ```toml
 [dependencies]
-usp = { git = "https://github.com/cpecontainers/usp", tag = "v0.3.0" }
+usp = { git = "https://github.com/cpecontainers/usp", tag = "v0.4.0" }
 ```
 
 ## Where it has run
@@ -118,6 +176,12 @@ Against obuspa as the Broker, in the
 - The client, on prplOS 5.2.1: Get, and Add, Set and Delete of a row
   of `Device.Hosts.AccessControl.`, with a bad value refused as 7012 and
   an unknown path as 7026.
+- A Service with a tree registering `Device.LMAP.`, on prplOS 5.2.1 and
+  RDK-B 2026Q1: Add of a row, Set of its parameters and of an object
+  under it, Delete, a value of the wrong type refused, a clash of unique
+  keys refused as 7014, an Add to a read-only table refused by the
+  Broker, and an ObjectCreation notification for a row the app added,
+  delivered to a Controller subscribed on the Broker's agent socket.
 - The client's `operate`, in
   [app-sample-ipoe-health](https://github.com/cpecontainers/app-sample-ipoe-health),
   on RDK-B 2026Q1: `Device.DHCPv4.Client.1.Renew()` refused as not in
