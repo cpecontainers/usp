@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/cpecontainers/usp/compare/v0.3.0...v0.4.0) (2026-12-14)
+
+
+### Added
+
+* **service:** a tree of objects with tables Controllers add rows to ([#7](https://github.com/cpecontainers/usp/issues/7)) ([64f5f33](https://github.com/cpecontainers/usp/commit/64f5f335c0197d494aed086718d1610c3b50246f))
+
 ## [0.3.0](https://github.com/cpecontainers/usp/compare/v0.2.0...v0.3.0) (2026-12-13)
 
 
