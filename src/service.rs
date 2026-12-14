@@ -1,18 +1,27 @@
-//! A USP Service with one object of parameters and events, and read-only
-//! tables under it. Nothing is creatable and there are no commands.
-//! and no commands.
+//! A USP Service: objects of the app's own, registered with the gateway's
+//! Broker and reached by Controllers through the gateway's agent.
+//!
+//! The app gives the Service either a [`Model`], one object of parameters
+//! and events with read-only tables under it, or a [`Tree`]: any objects,
+//! tables nested in tables, rows Controllers add and delete. There are no
+//! commands, and value changes are not notified; object creation and
+//! deletion are.
 //!
 //! As obuspa runs it: the Service sends its UDS handshake first (the
 //! Broker answers only after), then Register. The Broker follows with
 //! GetSupportedDM for the registered path, a Get of
 //! `Device.LocalAgent.Subscription.` to sync subscriptions, and an Add
 //! there for each Controller subscription that reaches this object.
-//! Events are sent only against those subscriptions, with the
+//! Notifications are sent only against those subscriptions, with the
 //! subscription's ID. A disconnect deregisters everything, so each
-//! connection registers afresh and starts with no subscriptions.
+//! connection registers afresh and starts with no subscriptions. The
+//! Broker refuses an Add before passing it on unless GetSupportedDM said
+//! the table is creatable.
 
 use crate::pb::{self, Value, Writer};
+use crate::tree::{self, Added, Refusal, Tree};
 use crate::{message, record, uds};
+use sealed::Backend;
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,8 +58,14 @@ const REGISTER_RESP: u64 = 20;
 // USP error codes.
 const ERR_NOT_SUPPORTED: u32 = 7001;
 const ERR_INVALID_VALUE: u32 = 7012;
-const ERR_NOT_CREATABLE: u32 = 7018;
 const ERR_INVALID_PATH: u32 = 7026;
+
+// GetSupportedDMResp: ObjAccessType and ParamAccessType.
+const OBJ_READ_ONLY: u64 = 0;
+const OBJ_ADD_DELETE: u64 = 1;
+const PARAM_READ_ONLY: u64 = 0;
+const PARAM_READ_WRITE: u64 = 1;
+const PARAM_WRITE_ONLY: u64 = 2;
 
 pub struct Param {
     pub name: &'static str,
@@ -59,7 +74,7 @@ pub struct Param {
     pub writable: bool,
 }
 
-/// A read-only table under the Service's object: `<root><name>.{i}.`, with
+/// A read-only table under a [`Model`]'s object: `<root><name>.{i}.`, with
 /// `<root><name>NumberOfEntries` beside it.
 pub struct Table {
     /// The table's name, without dots.
@@ -69,7 +84,7 @@ pub struct Table {
     pub params: &'static [Param],
 }
 
-/// What the Service registers: one object, its parameters and events, and
+/// What a [`Model`] registers: one object, its parameters and events, and
 /// its tables.
 pub struct Schema {
     /// UDS endpoint IDs carry exactly two colons (obuspa refuses others).
@@ -83,7 +98,8 @@ pub struct Schema {
     pub tables: &'static [Table],
 }
 
-/// The app's side: current values, and what a Set does.
+/// The app's side of a one-object Service: current values, and what a
+/// Set does.
 pub trait Model: Send + 'static {
     /// Parameter names and values. A parameter with nothing to report is
     /// left out.
@@ -95,6 +111,291 @@ pub trait Model: Send + 'static {
     /// it exists and a number is not reused.
     fn rows(&self, _table: &str) -> Vec<(u32, Vec<(&'static str, String)>)> {
         Vec::new()
+    }
+}
+
+/// One object as GetSupportedDM describes it.
+pub struct Described {
+    path: String,
+    access: u64,
+    multi: bool,
+    params: Vec<(String, u64, u8)>,
+    events: &'static [(&'static str, &'static [&'static str])],
+    keys: &'static [&'static str],
+}
+
+/// The two kinds of objects a Service serves, kept out of the public API.
+mod sealed {
+    use super::{Added, Described, Refusal};
+
+    /// What a Service serves: the app's objects behind one registered path.
+    pub trait Backend: Send + Sync + 'static {
+        fn endpoint(&self) -> &'static str;
+        fn root(&self) -> &'static str;
+        fn uri(&self) -> &'static str;
+        /// Full paths and values of every parameter, each object's together.
+        fn values(&self) -> Vec<(String, String)>;
+        /// Every parameter path the schema defines, instance numbers as `{i}`.
+        fn schema_params(&self) -> Vec<String>;
+        fn describe(&self) -> Vec<Described>;
+        /// Every row, with its unique keys and their values.
+        fn instances(&self) -> Vec<(String, Vec<(&'static str, String)>)>;
+        /// Returns, for each object path requested, the objects changed.
+        fn set(
+            &self,
+            updates: &[(String, Vec<(String, String)>)],
+        ) -> Result<Vec<Vec<String>>, Refusal>;
+        fn add(&self, table: &str, settings: &[(String, String)]) -> Result<Added, Refusal>;
+        fn delete(&self, path: &str) -> Result<Vec<String>, Refusal>;
+    }
+}
+
+struct Flat<M: Model> {
+    schema: &'static Schema,
+    model: Arc<Mutex<M>>,
+}
+
+impl<M: Model> Backend for Flat<M> {
+    fn endpoint(&self) -> &'static str {
+        self.schema.endpoint
+    }
+    fn root(&self) -> &'static str {
+        self.schema.root
+    }
+    fn uri(&self) -> &'static str {
+        self.schema.data_model_uri
+    }
+
+    fn values(&self) -> Vec<(String, String)> {
+        let root = self.schema.root;
+        let model = self.model.lock().unwrap();
+        let mut out: Vec<(String, String)> = model
+            .values()
+            .into_iter()
+            .map(|(k, v)| (format!("{root}{k}"), v))
+            .collect();
+        for t in self.schema.tables {
+            let rows = model.rows(t.name);
+            out.push((
+                format!("{root}{}NumberOfEntries", t.name),
+                rows.len().to_string(),
+            ));
+            for (n, row) in rows {
+                for (k, v) in row {
+                    out.push((format!("{root}{}.{n}.{k}", t.name), v));
+                }
+            }
+        }
+        out
+    }
+
+    fn schema_params(&self) -> Vec<String> {
+        let root = self.schema.root;
+        let mut out: Vec<String> = self
+            .schema
+            .params
+            .iter()
+            .map(|p| format!("{root}{}", p.name))
+            .collect();
+        for t in self.schema.tables {
+            out.push(format!("{root}{}NumberOfEntries", t.name));
+            out.extend(
+                t.params
+                    .iter()
+                    .map(|p| format!("{root}{}.{{i}}.{}", t.name, p.name)),
+            );
+        }
+        out
+    }
+
+    fn describe(&self) -> Vec<Described> {
+        let s = self.schema;
+        let access = |w: bool| if w { PARAM_READ_WRITE } else { PARAM_READ_ONLY };
+        let mut params: Vec<(String, u64, u8)> = s
+            .params
+            .iter()
+            .map(|p| (p.name.to_string(), access(p.writable), p.ty))
+            .collect();
+        for t in s.tables {
+            params.push((
+                format!("{}NumberOfEntries", t.name),
+                PARAM_READ_ONLY,
+                crate::UNSIGNED_INT,
+            ));
+        }
+        let mut out = vec![Described {
+            path: s.root.to_string(),
+            access: OBJ_READ_ONLY,
+            multi: false,
+            params,
+            events: s.events,
+            keys: &[],
+        }];
+        for t in s.tables {
+            out.push(Described {
+                path: format!("{}{}.{{i}}.", s.root, t.name),
+                access: OBJ_READ_ONLY,
+                multi: true,
+                params: t
+                    .params
+                    .iter()
+                    .map(|p| (p.name.to_string(), PARAM_READ_ONLY, p.ty))
+                    .collect(),
+                events: &[],
+                keys: std::slice::from_ref(&t.key),
+            });
+        }
+        out
+    }
+
+    fn instances(&self) -> Vec<(String, Vec<(&'static str, String)>)> {
+        let root = self.schema.root;
+        let model = self.model.lock().unwrap();
+        let mut out = Vec::new();
+        for t in self.schema.tables {
+            for (n, row) in model.rows(t.name) {
+                let key = row
+                    .iter()
+                    .find(|(k, _)| *k == t.key)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                out.push((format!("{root}{}.{n}.", t.name), vec![(t.key, key)]));
+            }
+        }
+        out
+    }
+
+    fn set(
+        &self,
+        updates: &[(String, Vec<(String, String)>)],
+    ) -> Result<Vec<Vec<String>>, Refusal> {
+        let root = self.schema.root;
+        let mut all = Vec::new();
+        for (obj, settings) in updates {
+            if obj != root {
+                return Err(Refusal::new(
+                    obj,
+                    tree::ERR_NO_OBJECT,
+                    "object does not exist",
+                ));
+            }
+            all.extend(settings.iter().cloned());
+        }
+        self.model
+            .lock()
+            .unwrap()
+            .set(&all)
+            .map_err(|(param, msg)| {
+                Refusal::new(format!("{root}{param}"), ERR_INVALID_VALUE, msg)
+            })?;
+        Ok(updates.iter().map(|_| vec![root.to_string()]).collect())
+    }
+
+    fn add(&self, table: &str, _: &[(String, String)]) -> Result<Added, Refusal> {
+        Err(Refusal::new(
+            table,
+            tree::ERR_NOT_CREATABLE,
+            "object is not creatable",
+        ))
+    }
+
+    fn delete(&self, _: &str) -> Result<Vec<String>, Refusal> {
+        Ok(Vec::new())
+    }
+}
+
+struct Trunk {
+    endpoint: &'static str,
+    root: &'static str,
+    uri: &'static str,
+    tree: Arc<Mutex<Tree>>,
+}
+
+impl Backend for Trunk {
+    fn endpoint(&self) -> &'static str {
+        self.endpoint
+    }
+    fn root(&self) -> &'static str {
+        self.root
+    }
+    fn uri(&self) -> &'static str {
+        self.uri
+    }
+
+    fn values(&self) -> Vec<(String, String)> {
+        self.tree.lock().unwrap().values()
+    }
+
+    fn schema_params(&self) -> Vec<String> {
+        let t = self.tree.lock().unwrap();
+        let mut out = Vec::new();
+        for o in t.schema() {
+            out.extend(o.params.iter().map(|p| format!("{}{}", o.path, p.name)));
+            out.extend(
+                t.counters(o)
+                    .into_iter()
+                    .map(|(c, _)| format!("{}{c}", o.path)),
+            );
+        }
+        out
+    }
+
+    fn describe(&self) -> Vec<Described> {
+        let t = self.tree.lock().unwrap();
+        t.schema()
+            .iter()
+            .map(|o| {
+                let multi = o.path.ends_with("{i}.");
+                let mut params: Vec<(String, u64, u8)> = o
+                    .params
+                    .iter()
+                    .map(|p| {
+                        let access = match p.access {
+                            tree::Access::ReadOnly => PARAM_READ_ONLY,
+                            tree::Access::ReadWrite => PARAM_READ_WRITE,
+                            tree::Access::WriteOnly => PARAM_WRITE_ONLY,
+                        };
+                        (p.name.to_string(), access, p.ty)
+                    })
+                    .collect();
+                params.extend(
+                    t.counters(o)
+                        .into_iter()
+                        .map(|(c, _)| (c, PARAM_READ_ONLY, crate::UNSIGNED_INT)),
+                );
+                Described {
+                    path: o.path.to_string(),
+                    access: if multi && o.creatable {
+                        OBJ_ADD_DELETE
+                    } else {
+                        OBJ_READ_ONLY
+                    },
+                    multi,
+                    params,
+                    events: o.events,
+                    keys: o.keys,
+                }
+            })
+            .collect()
+    }
+
+    fn instances(&self) -> Vec<(String, Vec<(&'static str, String)>)> {
+        self.tree.lock().unwrap().instances()
+    }
+
+    fn set(
+        &self,
+        updates: &[(String, Vec<(String, String)>)],
+    ) -> Result<Vec<Vec<String>>, Refusal> {
+        self.tree.lock().unwrap().controller_set(updates)
+    }
+
+    fn add(&self, table: &str, settings: &[(String, String)]) -> Result<Added, Refusal> {
+        self.tree.lock().unwrap().controller_add(table, settings)
+    }
+
+    fn delete(&self, path: &str) -> Result<Vec<String>, Refusal> {
+        self.tree.lock().unwrap().controller_delete(path)
     }
 }
 
@@ -125,32 +426,52 @@ impl Sub {
     }
 }
 
-/// An Add of one object: the subscription's instance and ID, or refused.
-type Added = Result<(usize, String), ()>;
-
 struct Link {
     stream: UnixStream,
     broker: String,
 }
 
-pub struct Service<M: Model> {
-    schema: &'static Schema,
-    model: Arc<Mutex<M>>,
+pub struct Service<B> {
+    backend: B,
     link: Mutex<Option<Link>>,
     subs: Mutex<Vec<Sub>>,
     next_id: AtomicU64,
 }
 
-/// Starts the Service on its own thread. It connects when the Broker's
-/// socket exists and reconnects when the Broker restarts.
+/// Starts a Service for one object of the app's [`Model`], on its own
+/// thread. It connects when the Broker's socket exists and reconnects when
+/// the Broker restarts.
 pub fn start<M: Model>(
     schema: &'static Schema,
     model: Arc<Mutex<M>>,
     socket: Option<String>,
-) -> Arc<Service<M>> {
+) -> Arc<Service<impl Backend>> {
+    spawn(Flat { schema, model }, socket)
+}
+
+/// Starts a Service for a [`Tree`], registering `root`, which must be one
+/// of the tree's objects.
+pub fn start_tree(
+    endpoint: &'static str,
+    root: &'static str,
+    data_model_uri: &'static str,
+    tree: Arc<Mutex<Tree>>,
+    socket: Option<String>,
+) -> Arc<Service<impl Backend>> {
+    spawn(
+        Trunk {
+            endpoint,
+            root,
+            uri: data_model_uri,
+            tree,
+        },
+        socket,
+    )
+}
+
+fn spawn<B: Backend>(backend: B, socket: Option<String>) -> Arc<Service<B>> {
     let s = Arc::new(Service {
-        schema,
-        model,
+        backend,
         link: Mutex::new(None),
         subs: Mutex::new(Vec::new()),
         next_id: AtomicU64::new(1),
@@ -188,21 +509,6 @@ fn matches(requested: &str, path: &str) -> bool {
     }
 }
 
-/// A path with every instance number and `*` written `{i}`, so it can be
-/// compared with the schema.
-fn schema_path(path: &str) -> String {
-    path.split('.')
-        .map(|seg| {
-            if seg == "*" || (!seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit())) {
-                "{i}"
-            } else {
-                seg
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(".")
-}
-
 fn error_msg(id: &str, code: u32, msg: &str, param: Option<&str>) -> Vec<u8> {
     message(id, ERROR, |b| {
         b.msg(3, |e| {
@@ -214,6 +520,10 @@ fn error_msg(id: &str, code: u32, msg: &str, param: Option<&str>) -> Vec<u8> {
             }
         });
     })
+}
+
+fn refused(id: &str, r: &Refusal) -> Vec<u8> {
+    error_msg(id, r.code, &r.message, Some(&r.path))
 }
 
 fn bad() -> io::Error {
@@ -233,9 +543,17 @@ fn settings(of: &[(u32, Value<'_>)]) -> Vec<(String, String)> {
         .collect()
 }
 
-impl<M: Model> Service<M> {
+/// The table a row belongs to: `Device.X.T.` for `Device.X.T.3.`.
+fn table_of(row: &str) -> &str {
+    let t = row.trim_end_matches('.');
+    t.rsplit_once('.')
+        .map(|(table, _)| table)
+        .map_or(row, |table| &row[..table.len() + 1])
+}
+
+impl<B: Backend> Service<B> {
     fn run(&self, fixed: Option<&str>) {
-        let name = self.schema.endpoint;
+        let name = self.backend.endpoint();
         let mut said = false;
         loop {
             let socket = fixed.unwrap_or_else(|| {
@@ -267,13 +585,14 @@ impl<M: Model> Service<M> {
         let l = l
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no broker"))?;
-        let rec = record(self.schema.endpoint, &l.broker, msg);
+        let rec = record(self.backend.endpoint(), &l.broker, msg);
         uds::send(&mut l.stream, &[(uds::RECORD, &rec)])
     }
 
     fn session(&self, socket: &str) -> io::Result<()> {
+        let endpoint = self.backend.endpoint();
         let mut s = UnixStream::connect(socket)?;
-        uds::send(&mut s, &[(uds::HANDSHAKE, self.schema.endpoint.as_bytes())])?;
+        uds::send(&mut s, &[(uds::HANDSHAKE, endpoint.as_bytes())])?;
         let broker = loop {
             let frame = uds::recv(&mut s)?;
             if let Some((_, v)) = frame.iter().find(|(t, _)| *t == uds::HANDSHAKE) {
@@ -287,7 +606,7 @@ impl<M: Model> Service<M> {
             stream: s.try_clone()?,
             broker: broker.clone(),
         });
-        let root = self.schema.root;
+        let root = self.backend.root();
         let reg = message(&self.id(), REGISTER, |b| {
             b.msg(1, |r| {
                 r.msg(10, |reg| {
@@ -298,10 +617,7 @@ impl<M: Model> Service<M> {
             });
         });
         self.send(&reg)?;
-        eprintln!(
-            "{}: connected to {broker}, registering {root}",
-            self.schema.endpoint
-        );
+        eprintln!("{endpoint}: connected to {broker}, registering {root}");
         loop {
             for (t, v) in uds::recv(&mut s)? {
                 match t {
@@ -341,21 +657,31 @@ impl<M: Model> Service<M> {
             return Ok(()); // a response to a Notify; nothing else is expected
         };
         let req = pb::fields(req.bytes()).map_err(|_| bad())?;
+        let mut created = Vec::new();
+        let mut deleted = Vec::new();
         let reply = match ty {
             GET => pb::get(&req, 1).map(|g| self.get(&id, g.bytes())),
             GET_SUPPORTED_DM => pb::get(&req, 2).map(|g| self.supported(&id, g.bytes())),
             GET_INSTANCES => pb::get(&req, 3).map(|g| self.instances(&id, g.bytes())),
             SET => pb::get(&req, 4).map(|g| self.set(&id, g.bytes())),
-            ADD => pb::get(&req, 5).map(|g| self.add(&id, g.bytes())),
-            DELETE => pb::get(&req, 6).map(|g| self.delete(&id, g.bytes())),
+            ADD => pb::get(&req, 5).map(|g| self.add(&id, g.bytes(), &mut created)),
+            DELETE => pb::get(&req, 6).map(|g| self.delete(&id, g.bytes(), &mut deleted)),
             _ => None,
         }
         .unwrap_or_else(|| error_msg(&id, ERR_NOT_SUPPORTED, "message not supported", None));
-        self.send(&reply)
+        self.send(&reply)?;
+        // The Controller learns of the change from the response first.
+        for (path, keys) in created {
+            self.notify_created(&path, &keys);
+        }
+        for path in deleted {
+            self.deleted(&path);
+        }
+        Ok(())
     }
 
     fn on_answer(&self, ty: u64, body: &[(u32, Value<'_>)]) {
-        let (name, root) = (self.schema.endpoint, self.schema.root);
+        let (name, root) = (self.backend.endpoint(), self.backend.root());
         if ty == ERROR {
             let e = pb::get(body, 3)
                 .and_then(|e| pb::fields(e.bytes()).ok())
@@ -373,28 +699,9 @@ impl<M: Model> Service<M> {
     }
 
     /// Full paths and values of everything a Get can return: the app's
-    /// object and its tables, and the subscriptions the Broker placed.
+    /// objects, and the subscriptions the Broker placed.
     fn all_values(&self) -> Vec<(String, String)> {
-        let root = self.schema.root;
-        let model = self.model.lock().unwrap();
-        let mut out: Vec<(String, String)> = model
-            .values()
-            .into_iter()
-            .map(|(k, v)| (format!("{root}{k}"), v))
-            .collect();
-        for t in self.schema.tables {
-            let rows = model.rows(t.name);
-            out.push((
-                format!("{root}{}NumberOfEntries", t.name),
-                rows.len().to_string(),
-            ));
-            for (n, row) in rows {
-                for (k, v) in row {
-                    out.push((format!("{root}{}.{n}.{k}", t.name), v));
-                }
-            }
-        }
-        drop(model);
+        let mut out = self.backend.values();
         for s in self.subs.lock().unwrap().iter() {
             for (k, v) in &s.params {
                 out.push((format!("{SUBS}{}.{k}", s.instance), v.clone()));
@@ -403,38 +710,18 @@ impl<M: Model> Service<M> {
         out
     }
 
-    /// Every parameter path the schema defines, instance numbers as `{i}`.
-    fn schema_params(&self) -> Vec<String> {
-        let root = self.schema.root;
-        let mut out: Vec<String> = self
-            .schema
-            .params
-            .iter()
-            .map(|p| format!("{root}{}", p.name))
-            .collect();
-        for t in self.schema.tables {
-            out.push(format!("{root}{}NumberOfEntries", t.name));
-            out.extend(
-                t.params
-                    .iter()
-                    .map(|p| format!("{root}{}.{{i}}.{}", t.name, p.name)),
-            );
-        }
-        out
-    }
-
-    /// Whether a requested path names this Service's object, a table, a
-    /// row, a parameter of any of them, or the subscription table.
+    /// Whether a requested path names one of the app's objects or
+    /// parameters, a part of a path above them, or the subscription table.
     fn known(&self, requested: &str) -> bool {
         if requested.starts_with(SUBS) {
             return true;
         }
-        let want = schema_path(requested);
+        let want = tree::schema_path(requested);
+        let params = self.backend.schema_params();
         if want.ends_with('.') {
-            self.schema.root.starts_with(&want)
-                || self.schema_params().iter().any(|p| p.starts_with(&want))
+            self.backend.root().starts_with(&want) || params.iter().any(|p| p.starts_with(&want))
         } else {
-            self.schema_params().contains(&want)
+            params.contains(&want)
         }
     }
 
@@ -482,25 +769,31 @@ impl<M: Model> Service<M> {
     fn supported(&self, id: &str, g: &[u8]) -> Vec<u8> {
         let f = pb::fields(g).unwrap_or_default();
         let paths: Vec<String> = pb::all(&f, 1).map(|v| v.str().to_string()).collect();
-        let schema = self.schema;
-        let root = schema.root;
+        let root = self.backend.root();
+        let objects = self.backend.describe();
         message(id, GET_SUPPORTED_DM_RESP, |b| {
             b.msg(2, |r| {
                 r.msg(2, |resp| {
                     for p in &paths {
                         resp.msg(1, |ror| {
                             ror.str(1, p);
-                            let want = schema_path(p);
+                            let want = tree::schema_path(p);
                             if !(root.starts_with(&want) || want.starts_with(root)) {
                                 ror.fixed32(2, ERR_INVALID_PATH).str(3, "invalid path");
                                 return;
                             }
-                            ror.str(4, schema.data_model_uri);
-                            if root.starts_with(&want) || want == root {
+                            ror.str(4, self.backend.uri());
+                            for o in objects
+                                .iter()
+                                .filter(|o| o.path.starts_with(&want) || want.starts_with(&o.path))
+                            {
+                                // Above the registered path is not ours to describe.
+                                if !o.path.starts_with(root) {
+                                    continue;
+                                }
                                 ror.msg(5, |so| {
-                                    // Read-only, single-instance object.
-                                    so.str(1, root).uint(2, 0).bool(3, false);
-                                    for (name, args) in schema.events {
+                                    so.str(1, &o.path).uint(2, o.access).bool(3, o.multi);
+                                    for (name, args) in o.events {
                                         so.msg(5, |se| {
                                             se.str(1, name);
                                             for a in *args {
@@ -508,33 +801,20 @@ impl<M: Model> Service<M> {
                                             }
                                         });
                                     }
-                                    for p in schema.params {
-                                        supported_param(so, p.name, p.writable, p.ty);
+                                    for (name, access, ty) in &o.params {
+                                        so.msg(6, |sp| {
+                                            // Value changes are not notified.
+                                            sp.str(1, name)
+                                                .uint(2, *access)
+                                                .uint(3, u64::from(*ty))
+                                                .uint(4, 2);
+                                        });
                                     }
-                                    for t in schema.tables {
-                                        supported_param(
-                                            so,
-                                            &format!("{}NumberOfEntries", t.name),
-                                            false,
-                                            crate::UNSIGNED_INT,
-                                        );
+                                    for key in o.keys {
+                                        so.msg(8, |uk| {
+                                            uk.str_item(1, key);
+                                        });
                                     }
-                                });
-                            }
-                            for t in schema.tables {
-                                let table = format!("{root}{}.{{i}}.", t.name);
-                                if !(table.starts_with(&want) || want.starts_with(&table)) {
-                                    continue;
-                                }
-                                ror.msg(5, |so| {
-                                    // Read-only, multi-instance object.
-                                    so.str(1, &table).uint(2, 0).bool(3, true);
-                                    for p in t.params {
-                                        supported_param(so, p.name, false, p.ty);
-                                    }
-                                    so.msg(8, |uk| {
-                                        uk.str_item(1, t.key);
-                                    });
                                 });
                             }
                         });
@@ -545,30 +825,15 @@ impl<M: Model> Service<M> {
     }
 
     /// The rows of the tables, and the subscriptions, under each requested
-    /// path, each with its key.
+    /// path, each with its keys.
     fn instances(&self, id: &str, g: &[u8]) -> Vec<u8> {
         let f = pb::fields(g).unwrap_or_default();
         let paths: Vec<String> = pb::all(&f, 1).map(|v| v.str().to_string()).collect();
-        let root = self.schema.root;
-        let mut rows: Vec<(String, &str, String)> = Vec::new();
-        {
-            let model = self.model.lock().unwrap();
-            for t in self.schema.tables {
-                for (n, row) in model.rows(t.name) {
-                    let key = row
-                        .iter()
-                        .find(|(k, _)| *k == t.key)
-                        .map(|(_, v)| v.clone())
-                        .unwrap_or_default();
-                    rows.push((format!("{root}{}.{n}.", t.name), t.key, key));
-                }
-            }
-        }
+        let mut rows = self.backend.instances();
         for s in self.subs.lock().unwrap().iter() {
             rows.push((
                 format!("{SUBS}{}.", s.instance),
-                "ID",
-                s.get("ID").to_string(),
+                vec![("ID", s.get("ID").to_string())],
             ));
         }
         message(id, GET_INSTANCES_RESP, |b| {
@@ -581,11 +846,12 @@ impl<M: Model> Service<M> {
                                 rpr.fixed32(2, ERR_INVALID_PATH).str(3, "invalid path");
                                 return;
                             }
-                            for (path, key, value) in
-                                rows.iter().filter(|(path, _, _)| matches(p, path))
-                            {
+                            for (path, keys) in rows.iter().filter(|(path, _)| matches(p, path)) {
                                 rpr.msg(4, |ci| {
-                                    ci.str(1, path).entry(2, key, value);
+                                    ci.str(1, path);
+                                    for (k, v) in keys {
+                                        ci.entry(2, k, v);
+                                    }
                                 });
                             }
                         });
@@ -597,57 +863,68 @@ impl<M: Model> Service<M> {
 
     fn set(&self, id: &str, g: &[u8]) -> Vec<u8> {
         let f = pb::fields(g).unwrap_or_default();
-        let root = self.schema.root;
-        let mut all = Vec::new();
-        for uo in pb::all(&f, 2) {
-            let uo = pb::fields(uo.bytes()).unwrap_or_default();
-            let obj = pb::get(&uo, 1).map(Value::str).unwrap_or("");
-            if obj != root {
-                return error_msg(id, ERR_INVALID_PATH, "object does not exist", Some(obj));
-            }
-            all.extend(settings(&uo));
-        }
-        if let Err((param, msg)) = self.model.lock().unwrap().set(&all) {
-            return error_msg(id, ERR_INVALID_VALUE, &msg, Some(&format!("{root}{param}")));
-        }
+        let updates: Vec<(String, Vec<(String, String)>)> = pb::all(&f, 2)
+            .map(|uo| {
+                let uo = pb::fields(uo.bytes()).unwrap_or_default();
+                let obj = pb::get(&uo, 1).map(Value::str).unwrap_or("").to_string();
+                (obj, settings(&uo))
+            })
+            .collect();
+        let changed = match self.backend.set(&updates) {
+            Ok(c) => c,
+            Err(r) => return refused(id, &r),
+        };
         message(id, SET_RESP, |b| {
             b.msg(2, |r| {
                 r.msg(4, |sr| {
-                    sr.msg(1, |uor| {
-                        uor.str(1, root).msg(2, |st| {
-                            st.msg(2, |ok| {
-                                ok.msg(1, |uir| {
-                                    uir.str(1, root);
-                                    for (k, v) in &all {
-                                        uir.entry(3, k, v);
+                    for ((requested, settings), objects) in updates.iter().zip(&changed) {
+                        sr.msg(1, |uor| {
+                            uor.str(1, requested).msg(2, |st| {
+                                st.msg(2, |ok| {
+                                    for o in objects {
+                                        ok.msg(1, |uir| {
+                                            uir.str(1, o);
+                                            for (k, v) in settings {
+                                                uir.entry(3, k, v);
+                                            }
+                                        });
                                     }
                                 });
                             });
                         });
-                    });
+                    }
                 });
             });
         })
     }
 
-    /// The Broker adds a row for each Controller subscription that
-    /// reaches this object. Nothing else is creatable.
-    fn add(&self, id: &str, g: &[u8]) -> Vec<u8> {
+    /// Adds the Broker's rows for the Controller subscriptions that reach
+    /// these objects, and Controllers' rows in the app's tables.
+    fn add(
+        &self,
+        id: &str,
+        g: &[u8],
+        created: &mut Vec<(String, Vec<(&'static str, String)>)>,
+    ) -> Vec<u8> {
         let f = pb::fields(g).unwrap_or_default();
-        let mut out: Vec<(String, Added)> = Vec::new();
+        let mut out: Vec<(String, Result<Added, Refusal>)> = Vec::new();
         for co in pb::all(&f, 2) {
             let co = pb::fields(co.bytes()).unwrap_or_default();
             let path = pb::get(&co, 1).map(Value::str).unwrap_or("").to_string();
+            let params = settings(&co);
             let res = if path == SUBS {
-                let params = settings(&co);
                 let mut subs = self.subs.lock().unwrap();
                 let instance = subs.iter().map(|s| s.instance).max().unwrap_or(0) + 1;
                 let sub = Sub { instance, params };
                 let sub_id = sub.get("ID").to_string();
                 subs.push(sub);
-                Ok((instance, sub_id))
+                Ok((format!("{SUBS}{instance}."), vec![("ID", sub_id)]))
             } else {
-                Err(())
+                let res = self.backend.add(&path, &params);
+                if let Ok(r) = &res {
+                    created.push(r.clone());
+                }
+                res
             };
             out.push((path, res));
         }
@@ -657,16 +934,17 @@ impl<M: Model> Service<M> {
                     for (path, res) in &out {
                         ar.msg(1, |cor| {
                             cor.str(1, path).msg(2, |st| match res {
-                                Ok((instance, sub_id)) => {
+                                Ok((row, keys)) => {
                                     st.msg(2, |ok| {
-                                        ok.str(1, &format!("{SUBS}{instance}."))
-                                            .entry(3, "ID", sub_id);
+                                        ok.str(1, row);
+                                        for (k, v) in keys {
+                                            ok.entry(3, k, v);
+                                        }
                                     });
                                 }
-                                Err(()) => {
+                                Err(r) => {
                                     st.msg(1, |e| {
-                                        e.fixed32(1, ERR_NOT_CREATABLE)
-                                            .str(2, "object is not creatable");
+                                        e.fixed32(1, r.code).str(2, &r.message);
                                     });
                                 }
                             });
@@ -677,31 +955,46 @@ impl<M: Model> Service<M> {
         })
     }
 
-    fn delete(&self, id: &str, g: &[u8]) -> Vec<u8> {
+    fn delete(&self, id: &str, g: &[u8], deleted: &mut Vec<String>) -> Vec<u8> {
         let f = pb::fields(g).unwrap_or_default();
         let paths: Vec<String> = pb::all(&f, 2).map(|v| v.str().to_string()).collect();
         let mut out = Vec::new();
         for p in &paths {
-            let mut subs = self.subs.lock().unwrap();
-            let gone: Vec<String> = subs
-                .iter()
-                .map(|s| format!("{SUBS}{}.", s.instance))
-                .filter(|k| p.starts_with(SUBS) && p.len() > SUBS.len() && matches(p, k))
-                .collect();
-            subs.retain(|s| !gone.contains(&format!("{SUBS}{}.", s.instance)));
-            out.push((p.clone(), gone));
+            if p.starts_with(SUBS) {
+                let mut subs = self.subs.lock().unwrap();
+                let gone: Vec<String> = subs
+                    .iter()
+                    .map(|s| format!("{SUBS}{}.", s.instance))
+                    .filter(|k| p.len() > SUBS.len() && matches(p, k))
+                    .collect();
+                subs.retain(|s| !gone.contains(&format!("{SUBS}{}.", s.instance)));
+                out.push((p.clone(), Ok(gone)));
+            } else {
+                let res = self.backend.delete(p);
+                if let Ok(rows) = &res {
+                    deleted.extend(rows.iter().cloned());
+                }
+                out.push((p.clone(), res));
+            }
         }
         message(id, DELETE_RESP, |b| {
             b.msg(2, |r| {
                 r.msg(6, |dr| {
-                    for (p, affected) in &out {
+                    for (p, res) in &out {
                         dr.msg(1, |dor| {
-                            dor.str(1, p).msg(2, |st| {
-                                st.msg(2, |ok| {
-                                    for a in affected {
-                                        ok.str_item(1, a);
-                                    }
-                                });
+                            dor.str(1, p).msg(2, |st| match res {
+                                Ok(affected) => {
+                                    st.msg(2, |ok| {
+                                        for a in affected {
+                                            ok.str_item(1, a);
+                                        }
+                                    });
+                                }
+                                Err(r) => {
+                                    st.msg(1, |e| {
+                                        e.fixed32(1, r.code).str(2, &r.message);
+                                    });
+                                }
                             });
                         });
                     }
@@ -710,47 +1003,82 @@ impl<M: Model> Service<M> {
         })
     }
 
-    /// Sends an event to every subscription that asks for it. `name` is
-    /// one of the schema's events, with its `!`.
-    pub fn event(&self, name: &str, args: &[(&str, String)]) {
-        let root = self.schema.root;
-        let path = format!("{root}{name}");
+    /// Sends one notification to every subscription that asks for it.
+    fn notify(&self, notif_type: &str, path: &str, body: impl Fn(&mut Writer)) {
         let wanted: Vec<String> = self
             .subs
             .lock()
             .unwrap()
             .iter()
-            .filter(|s| s.wants("Event", &path))
+            .filter(|s| s.wants(notif_type, path))
             .map(|s| s.get("ID").to_string())
             .collect();
         for sub_id in wanted {
             let msg = message(&self.id(), NOTIFY, |b| {
                 b.msg(1, |r| {
                     r.msg(8, |n| {
-                        n.str(1, &sub_id).msg(3, |e| {
-                            e.str(1, root).str(2, name);
-                            for (k, v) in args {
-                                e.entry(3, k, v);
-                            }
-                        });
+                        n.str(1, &sub_id);
+                        body(n);
                     });
                 });
             });
             if let Err(e) = self.send(&msg) {
-                eprintln!("{}: notify: {e}", self.schema.endpoint);
+                eprintln!("{}: notify: {e}", self.backend.endpoint());
             }
         }
     }
-}
 
-fn supported_param(so: &mut Writer, name: &str, writable: bool, ty: u8) {
-    so.msg(6, |sp| {
-        // The last field: value changes are not notified by this Service.
-        sp.str(1, name)
-            .uint(2, u64::from(writable))
-            .uint(3, u64::from(ty))
-            .uint(4, 2);
-    });
+    /// Sends an event of the registered object. `name` is one of its
+    /// events, with its `!`.
+    pub fn event(&self, name: &str, args: &[(&str, String)]) {
+        self.event_at(self.backend.root(), name, args);
+    }
+
+    /// Sends an event of any of the app's objects, by its path with
+    /// instance numbers.
+    pub fn event_at(&self, object: &str, name: &str, args: &[(&str, String)]) {
+        let path = format!("{object}{name}");
+        self.notify("Event", &path, |n| {
+            n.msg(3, |e| {
+                e.str(1, object).str(2, name);
+                for (k, v) in args {
+                    e.entry(3, k, v);
+                }
+            });
+        });
+    }
+
+    fn notify_created(&self, row: &str, keys: &[(&'static str, String)]) {
+        self.notify("ObjectCreation", table_of(row), |n| {
+            n.msg(5, |c| {
+                c.str(1, row);
+                for (k, v) in keys {
+                    c.entry(2, k, v);
+                }
+            });
+        });
+    }
+
+    /// Tells subscribed Controllers of a row the app added to a table.
+    pub fn created(&self, row: &str) {
+        let keys = self
+            .backend
+            .instances()
+            .into_iter()
+            .find(|(p, _)| p == row)
+            .map(|(_, k)| k)
+            .unwrap_or_default();
+        self.notify_created(row, &keys);
+    }
+
+    /// Tells subscribed Controllers of a row deleted from a table.
+    pub fn deleted(&self, row: &str) {
+        self.notify("ObjectDeletion", table_of(row), |n| {
+            n.msg(6, |d| {
+                d.str(1, row);
+            });
+        });
+    }
 }
 
 /// Whether a RegisterResp body accepted every path.
@@ -769,6 +1097,7 @@ fn registered(body: &[(u32, Value<'_>)]) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tree::{obj, p, Access, Obj};
 
     #[test]
     fn requested_paths_match_objects_parameters_and_wildcards() {
@@ -824,19 +1153,25 @@ mod tests {
         }],
     };
 
-    fn service() -> Service<Devices> {
+    fn service<B: Backend>(backend: B) -> Service<B> {
         Service {
-            schema: &SCHEMA,
-            model: Arc::new(Mutex::new(Devices)),
+            backend,
             link: Mutex::new(None),
             subs: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(1),
         }
     }
 
+    fn flat() -> Service<Flat<Devices>> {
+        service(Flat {
+            schema: &SCHEMA,
+            model: Arc::new(Mutex::new(Devices)),
+        })
+    }
+
     #[test]
     fn a_table_is_served_with_its_count_and_its_own_instance_numbers() {
-        let values = service().all_values();
+        let values = flat().all_values();
         assert!(values.contains(&("Device.X_A_B.DeviceNumberOfEntries".into(), "2".into())));
         assert!(values.contains(&(
             "Device.X_A_B.Device.4.PhysAddress".into(),
@@ -849,7 +1184,7 @@ mod tests {
 
     #[test]
     fn paths_into_the_tables_are_known_and_others_are_not() {
-        let s = service();
+        let s = flat();
         for known in [
             "Device.X_A_B.",
             "Device.",
@@ -872,31 +1207,106 @@ mod tests {
     }
 
     #[test]
-    fn schema_paths_write_instances_as_i() {
-        assert_eq!(
-            schema_path("Device.X_A_B.Device.12.HostName"),
-            "Device.X_A_B.Device.{i}.HostName"
-        );
-        assert_eq!(
-            schema_path("Device.X_A_B.Device.*."),
-            "Device.X_A_B.Device.{i}."
-        );
-        assert_eq!(schema_path("Device.X_A_B."), "Device.X_A_B.");
-    }
-
-    #[test]
-    fn a_subscription_wants_its_events_only() {
-        let sub = |enable: &str| Sub {
+    fn a_subscription_wants_its_notifications_only() {
+        let sub = |enable: &str, ty: &str, refs: &str| Sub {
             instance: 1,
             params: vec![
                 ("Enable".into(), enable.into()),
-                ("NotifType".into(), "Event".into()),
-                ("ReferenceList".into(), "Device.X_A_B.Sample!".into()),
+                ("NotifType".into(), ty.into()),
+                ("ReferenceList".into(), refs.into()),
             ],
         };
-        assert!(sub("true").wants("Event", "Device.X_A_B.Sample!"));
-        assert!(!sub("true").wants("ValueChange", "Device.X_A_B.Sample!"));
-        assert!(!sub("true").wants("Event", "Device.X_A_B.Other!"));
-        assert!(!sub("false").wants("Event", "Device.X_A_B.Sample!"));
+        let ev = |e| sub(e, "Event", "Device.X_A_B.Sample!");
+        assert!(ev("true").wants("Event", "Device.X_A_B.Sample!"));
+        assert!(!ev("true").wants("ValueChange", "Device.X_A_B.Sample!"));
+        assert!(!ev("true").wants("Event", "Device.X_A_B.Other!"));
+        assert!(!ev("false").wants("Event", "Device.X_A_B.Sample!"));
+        let oc = sub("true", "ObjectCreation", "Device.LMAP.Report.");
+        assert!(oc.wants("ObjectCreation", table_of("Device.LMAP.Report.7.")));
+        assert!(!oc.wants("ObjectCreation", table_of("Device.LMAP.Event.7.")));
+    }
+
+    #[test]
+    fn rows_belong_to_their_table() {
+        assert_eq!(table_of("Device.LMAP.Report.7."), "Device.LMAP.Report.");
+        assert_eq!(
+            table_of("Device.LMAP.Report.7.Result.2."),
+            "Device.LMAP.Report.7.Result."
+        );
+    }
+
+    static TREE: &[Obj] = &[
+        obj(
+            "Device.T.",
+            false,
+            &[p("Version", crate::STRING, Access::ReadOnly)],
+        ),
+        Obj {
+            keys: &["Alias"],
+            ..obj(
+                "Device.T.Row.{i}.",
+                true,
+                &[
+                    p("Alias", crate::STRING, Access::ReadWrite),
+                    p("Key", crate::STRING, Access::WriteOnly),
+                ],
+            )
+        },
+        obj(
+            "Device.T.Log.{i}.",
+            false,
+            &[p("Text", crate::STRING, Access::ReadOnly)],
+        ),
+    ];
+
+    fn trunk() -> Service<Trunk> {
+        service(Trunk {
+            endpoint: "os::t",
+            root: "Device.T.",
+            uri: "urn:t",
+            tree: Arc::new(Mutex::new(Tree::new(TREE))),
+        })
+    }
+
+    #[test]
+    fn a_tree_describes_its_tables_and_who_may_create_rows() {
+        let d = trunk().backend.describe();
+        let row = d.iter().find(|o| o.path == "Device.T.Row.{i}.").unwrap();
+        assert_eq!((row.access, row.multi), (OBJ_ADD_DELETE, true));
+        assert!(row
+            .params
+            .contains(&("Key".into(), PARAM_WRITE_ONLY, crate::STRING)));
+        let log = d.iter().find(|o| o.path == "Device.T.Log.{i}.").unwrap();
+        assert_eq!(log.access, OBJ_READ_ONLY);
+        let top = d.iter().find(|o| o.path == "Device.T.").unwrap();
+        assert!(top.params.contains(&(
+            "RowNumberOfEntries".into(),
+            PARAM_READ_ONLY,
+            crate::UNSIGNED_INT
+        )));
+    }
+
+    #[test]
+    fn a_tree_is_added_to_set_and_deleted_through_the_service() {
+        let s = trunk();
+        let (row, keys) = s.backend.add("Device.T.Row.", &[]).unwrap();
+        assert_eq!(row, "Device.T.Row.1.");
+        assert_eq!(keys, [("Alias", "cpe-1".to_string())]);
+        assert!(s.known("Device.T.Row.1.Alias"));
+        assert!(s.known("Device.T.RowNumberOfEntries"));
+        assert!(!s.known("Device.T.Row.1.Nope"));
+        let changed = s
+            .backend
+            .set(&[("Device.T.Row.*.".into(), vec![("Alias".into(), "a".into())])])
+            .unwrap();
+        assert_eq!(changed, [["Device.T.Row.1."]]);
+        assert_eq!(
+            s.backend.add("Device.T.Log.", &[]).unwrap_err().code,
+            tree::ERR_NOT_CREATABLE
+        );
+        assert_eq!(
+            s.backend.delete("Device.T.Row.1.").unwrap(),
+            ["Device.T.Row.1."]
+        );
     }
 }

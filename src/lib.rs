@@ -5,24 +5,28 @@
 //! A gateway's USP Broker listens on two sockets, and an app uses one or
 //! both:
 //!
-//! - [`service`]: the app has objects of its own: one object, with read-only
-//!   tables under it. It registers them on
-//!   the Broker's controller socket, and Controllers then reach them
-//!   through the gateway's agent.
+//! - [`service`]: the app has objects of its own, either one object with
+//!   read-only tables under it or a [`tree`] of objects and tables
+//!   Controllers add rows to. It registers them on the Broker's
+//!   controller socket, and Controllers then reach them through the
+//!   gateway's agent.
 //! - [`client`]: the app reads or changes the gateway's data model. It
 //!   connects to the Broker's agent socket and acts as a Controller.
 
 pub mod client;
 mod pb;
 pub mod service;
+pub mod tree;
 mod uds;
 
 /// USP ParamValueType, for a parameter's `ty`.
 pub const BOOLEAN: u8 = 2;
 pub const DATE_TIME: u8 = 3;
 pub const INT: u8 = 6;
+pub const LONG: u8 = 7;
 pub const STRING: u8 = 8;
 pub const UNSIGNED_INT: u8 = 9;
+pub const UNSIGNED_LONG: u8 = 10;
 
 const RECORD_VERSION: &str = "1.3";
 
