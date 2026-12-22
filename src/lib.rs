@@ -16,6 +16,7 @@
 pub mod client;
 mod pb;
 pub mod service;
+pub mod stop;
 pub mod tree;
 mod uds;
 

@@ -158,6 +158,15 @@ may read or write is the gateway's decision, so a path can come back
 refused: a Get reports that per path, the others as an error with the
 USP code.
 
+## Stopping
+
+An app is usually its container's first process, which gets a signal
+only if it asks for one, so a stop is otherwise ignored until the
+runtime kills it. `stop::exit_on_signal()` exits on SIGTERM (crun,
+Dobby, Docker), SIGPWR (LXC, as prplOS uses) and SIGINT. An app that
+has to undo what it set on the gateway first calls `stop::watch()` and
+checks `stop::requested()`.
+
 ## What a gateway has to provide
 
 - The sockets, inside the app's container. TR-369 recommends
