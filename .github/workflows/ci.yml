@@ -33,4 +33,5 @@ jobs:
         with:
           toolchain: nightly-2026-10-15
           components: rust-src
-      - run: cargo check --locked --target ${{ matrix.target }} -Zbuild-std=std,panic_abort
+      # rust-toolchain.toml pins stable, so the nightly is named.
+      - run: cargo +nightly-2026-10-15 check --locked --target ${{ matrix.target }} -Zbuild-std=std,panic_abort
