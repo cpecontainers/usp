@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.5.0](https://github.com/cpecontainers/usp/compare/v0.4.0...v0.5.0) (2026-12-22)
+
+
+### Added
+
+* **client:** set, add and delete many objects in one message ([#9](https://github.com/cpecontainers/usp/issues/9)) ([adabc69](https://github.com/cpecontainers/usp/commit/adabc69544c38c9f5bcbfdc41de42ab789e7fe48))
+* **stop:** exit or notice when the runtime stops the app ([#11](https://github.com/cpecontainers/usp/issues/11)) ([505ad5b](https://github.com/cpecontainers/usp/commit/505ad5bc9b1bbecfc9b72aeccddd20fa8d27c690))
+* **tree:** keep what Controllers wrote across restarts ([#10](https://github.com/cpecontainers/usp/issues/10)) ([a1c81b5](https://github.com/cpecontainers/usp/commit/a1c81b576fc035448fb5be267b4e8fdf50d1fdb5))
+
 ## [0.4.0](https://github.com/cpecontainers/usp/compare/v0.3.0...v0.4.0) (2026-12-14)
 
 
