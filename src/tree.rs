@@ -125,6 +125,33 @@ pub struct Tree {
     last: BTreeMap<String, u32>,
     rules: Option<Rules>,
     generation: u64,
+    /// Where what Controllers wrote is kept, so a restart or an update of
+    /// the app does not lose it.
+    store: Option<std::path::PathBuf>,
+}
+
+fn escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+}
+
+fn unescape(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some(o) => out.push(o),
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The path of a schema object with every `{i}` replaced by `*`-free
@@ -210,6 +237,7 @@ impl Tree {
             last: BTreeMap::new(),
             rules: None,
             generation: 0,
+            store: None,
         };
         for o in schema.iter().filter(|o| !o.path.contains("{i}")) {
             t.create(o.path);
@@ -221,6 +249,101 @@ impl Tree {
     pub fn rules(mut self, rules: Rules) -> Tree {
         self.rules = Some(rules);
         self
+    }
+
+    /// Keeps what Controllers write in the file at `path`: read back now,
+    /// and written again after every change a Controller makes. Only what a
+    /// Controller can write is kept, writable parameters and the rows of
+    /// tables it can add to; what the app sets itself is its own to set
+    /// again. A file that cannot be read is left alone and started over.
+    pub fn persist(mut self, path: impl Into<std::path::PathBuf>) -> Tree {
+        let path = path.into();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            self.load(&text);
+        }
+        self.store = Some(path);
+        self
+    }
+
+    fn load(&mut self, text: &str) {
+        let mut lines: Vec<Vec<String>> = text
+            .lines()
+            .map(|l| l.split('\t').map(unescape).collect())
+            .collect();
+        // Rows before their parameters, parents before children.
+        lines.sort_by(|a, b| (a[0] != "O", a.get(1)).cmp(&(b[0] != "O", b.get(1))));
+        for f in &lines {
+            match f.as_slice() {
+                [kind, row] if kind == "O" => {
+                    let creatable = self.def(&schema_path(row)).is_some_and(|d| d.creatable);
+                    let parent_there = table_of(row).is_some_and(|t| {
+                        let t = &t[..t.len() - 1];
+                        t.rfind('.').is_some_and(|i| self.exists(&t[..i + 1]))
+                    });
+                    if creatable && parent_there && !self.exists(row) {
+                        self.create(row);
+                    }
+                }
+                [kind, table, n] if kind == "L" => {
+                    if let Ok(n) = n.parse::<u32>() {
+                        let last = self.last.entry(table.clone()).or_insert(0);
+                        *last = (*last).max(n);
+                    }
+                }
+                [kind, object, name, value] if kind == "V" => {
+                    let Some(def) = self.def(&schema_path(object)) else {
+                        continue;
+                    };
+                    if let Some(p) = def.params.iter().find(|p| p.name == *name) {
+                        if p.access != Access::ReadOnly && valid(p, value).is_ok() {
+                            self.set(object, p.name, value.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for row in self.objects.keys().cloned().collect::<Vec<_>>() {
+            if let Some(table) = table_of(&row) {
+                let n = row[table.len()..row.len() - 1].parse::<u32>().unwrap_or(0);
+                let last = self.last.entry(table.to_string()).or_insert(0);
+                *last = (*last).max(n);
+            }
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.store else { return };
+        let mut out = String::new();
+        for (object, params) in &self.objects {
+            let Some(def) = self.def(&schema_path(object)) else {
+                continue;
+            };
+            if table_of(object).is_some() {
+                if !def.creatable {
+                    continue;
+                }
+                out.push_str(&format!("O\t{}\n", escape(object)));
+            }
+            for p in def.params.iter().filter(|p| p.access != Access::ReadOnly) {
+                if let Some(v) = params.get(p.name) {
+                    out.push_str(&format!(
+                        "V\t{}\t{}\t{}\n",
+                        escape(object),
+                        p.name,
+                        escape(v)
+                    ));
+                }
+            }
+        }
+        for (table, n) in &self.last {
+            out.push_str(&format!("L\t{}\t{n}\n", escape(table)));
+        }
+        let tmp = path.with_extension("new");
+        let written = std::fs::write(&tmp, out).and_then(|_| std::fs::rename(&tmp, path));
+        if let Err(e) = written {
+            eprintln!("usp: cannot keep settings in {}: {e}", path.display());
+        }
     }
 
     pub fn schema(&self) -> &'static [Obj] {
@@ -460,6 +583,7 @@ impl Tree {
         }
         *self = next;
         self.generation += 1;
+        self.save();
         Ok(())
     }
 
@@ -804,5 +928,41 @@ mod tests {
                 vec![("Alias", "cpe-1".to_string()), ("Name", "a".to_string())]
             )]
         );
+    }
+
+    #[test]
+    fn what_controllers_wrote_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("usp-persist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tree");
+        let _ = std::fs::remove_file(&file);
+
+        let mut t = Tree::new(SCHEMA).persist(&file);
+        let (a1, _) = t
+            .controller_add("Device.X.Agent.", &s(&[("Name", "one\twith tab")]))
+            .unwrap();
+        let (a2, _) = t
+            .controller_add("Device.X.Agent.", &s(&[("Name", "two")]))
+            .unwrap();
+        t.controller_add(&format!("{a2}Option."), &s(&[("Value", "v")]))
+            .unwrap();
+        t.controller_set(&[(format!("{a2}Timer."), s(&[("Interval", "30")]))])
+            .unwrap();
+        t.controller_delete(&a1).unwrap();
+        // The app's own row is not kept.
+        t.add("Device.X.Result.", &[("Status", "done")]);
+
+        let back = Tree::new(SCHEMA).persist(&file);
+        assert_eq!(back.rows("Device.X.Agent."), vec![a2.clone()]);
+        assert_eq!(back.value(&a2, "Name"), "two");
+        assert_eq!(back.value(&format!("{a2}Timer."), "Interval"), "30");
+        assert_eq!(back.value(&format!("{a2}Option.1."), "Value"), "v");
+        assert!(back.rows("Device.X.Result.").is_empty());
+
+        // A deleted row's number is not given out again.
+        let mut back = back;
+        let (a3, _) = back.controller_add("Device.X.Agent.", &[]).unwrap();
+        assert_eq!(a3, "Device.X.Agent.3.");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
