@@ -19,3 +19,18 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+
+  # Gateways run big-endian and 32-bit MIPS, which have no prebuilt std
+  # and no 64-bit atomics; the apps build for them on this nightly.
+  mips:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [mips-unknown-linux-musl, mips64-unknown-linux-muslabi64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-15
+          components: rust-src
+      - run: cargo check --locked --target ${{ matrix.target }} -Zbuild-std=std,panic_abort
