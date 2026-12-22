@@ -212,27 +212,96 @@ impl Client {
 
     /// Sets parameters of one object, all or none.
     pub fn set(&mut self, object: &str, params: &[(&str, &str)]) -> Result<(), Error> {
+        self.set_all(&[(object, params)])
+    }
+
+    /// Sets parameters of several objects in one message, all or none. A
+    /// gateway applies one message as one change: a firewall rebuilt once,
+    /// a service restarted once, however many objects it touches. Keep a
+    /// message within one USP Service: some Brokers refuse all-or-nothing
+    /// across two.
+    pub fn set_all(&mut self, objects: &[(&str, &[(&str, &str)])]) -> Result<(), Error> {
         let resp = self.call(SET, |r| {
             r.msg(4, |s| {
-                s.bool(1, false).msg(2, |uo| settings(uo, object, params));
+                s.bool(1, false);
+                for (object, params) in objects {
+                    s.msg(2, |uo| settings(uo, object, params));
+                }
             });
         })?;
-        outcome(&resp, 4).map(|_| ())
+        outcomes(&resp, 4).map(|_| ())
     }
 
     /// Adds a row to a table and returns its path, such as
     /// `Device.Hosts.AccessControl.3.`.
     pub fn add(&mut self, table: &str, params: &[(&str, &str)]) -> Result<String, Error> {
+        Ok(self.add_all(&[(table, params)])?.remove(0))
+    }
+
+    /// Adds rows, to one table or several, in one message, all or none,
+    /// and returns their paths in the order asked. As with
+    /// [`Client::set_all`], one message is one change on the gateway.
+    pub fn add_all(&mut self, rows: &[(&str, &[(&str, &str)])]) -> Result<Vec<String>, Error> {
         let resp = self.call(ADD, |r| {
             r.msg(5, |a| {
-                a.bool(1, false).msg(2, |co| settings(co, table, params));
+                a.bool(1, false);
+                for (table, params) in rows {
+                    a.msg(2, |co| settings(co, table, params));
+                }
             });
         })?;
-        let success = outcome(&resp, 5)?;
-        Ok(pb::get(&pb::fields(&success)?, 1)
-            .map(Value::str)
-            .ok_or(Error::Malformed)?
-            .to_string())
+        let created = outcomes(&resp, 5)?
+            .iter()
+            .map(|success| {
+                Ok(pb::get(&pb::fields(success)?, 1)
+                    .map(Value::str)
+                    .ok_or(Error::Malformed)?
+                    .to_string())
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        if created.len() != rows.len() {
+            return Err(Error::Malformed);
+        }
+        Ok(created)
+    }
+
+    /// Adds rows in one message, each on its own: the gateway creates the
+    /// ones it can and refuses the others, and the result says which, in
+    /// the order asked. For rows that stand alone, such as independent
+    /// firewall rules: one message is one change on the gateway, and one
+    /// row it cannot take does not cost the rest.
+    pub fn add_each(
+        &mut self,
+        rows: &[(&str, &[(&str, &str)])],
+    ) -> Result<Vec<Result<String, Error>>, Error> {
+        let resp = self.call(ADD, |r| {
+            r.msg(5, |a| {
+                a.bool(1, true);
+                for (table, params) in rows {
+                    a.msg(2, |co| settings(co, table, params));
+                }
+            });
+        })?;
+        let resp = pb::fields(&resp)?;
+        let body = pb::fields(pb::get(&resp, 5).ok_or(Error::Malformed)?.bytes())?;
+        let mut out = Vec::new();
+        for result in pb::all(&body, 1) {
+            let result = pb::fields(result.bytes())?;
+            let status = pb::fields(pb::get(&result, 2).ok_or(Error::Malformed)?.bytes())?;
+            out.push(match pb::get(&status, 1) {
+                Some(f) => Err(failure(&pb::fields(f.bytes())?)),
+                None => {
+                    let ok = pb::fields(pb::get(&status, 2).ok_or(Error::Malformed)?.bytes())?;
+                    pb::get(&ok, 1)
+                        .map(|v| v.str().to_string())
+                        .ok_or(Error::Malformed)
+                }
+            });
+        }
+        if out.len() != rows.len() {
+            return Err(Error::Malformed);
+        }
+        Ok(out)
     }
 
     /// Deletes rows and returns the paths that went.
@@ -245,10 +314,11 @@ impl Client {
                 }
             });
         })?;
-        let success = outcome(&resp, 6)?;
-        Ok(pb::all(&pb::fields(&success)?, 1)
-            .map(|v| v.str().to_string())
-            .collect())
+        let mut gone = Vec::new();
+        for success in outcomes(&resp, 6)? {
+            gone.extend(pb::all(&pb::fields(&success)?, 1).map(|v| v.str().to_string()));
+        }
+        Ok(gone)
     }
 }
 
@@ -303,20 +373,30 @@ fn failure(e: &[(u32, Value<'_>)]) -> Error {
     }
 }
 
-/// The success part of a Set, Add or Delete response's first result, or
-/// its failure. `field` is the response's number in `Response`.
-fn outcome(resp: &[u8], field: u32) -> Result<Vec<u8>, Error> {
+/// The success part of every result of a Set, Add or Delete response,
+/// in order, or the first failure. `field` is the response's number in
+/// `Response`.
+fn outcomes(resp: &[u8], field: u32) -> Result<Vec<Vec<u8>>, Error> {
     let resp = pb::fields(resp)?;
     let body = pb::fields(pb::get(&resp, field).ok_or(Error::Malformed)?.bytes())?;
-    let result = pb::fields(pb::get(&body, 1).ok_or(Error::Malformed)?.bytes())?;
-    let status = pb::fields(pb::get(&result, 2).ok_or(Error::Malformed)?.bytes())?;
-    if let Some(f) = pb::get(&status, 1) {
-        return Err(failure(&pb::fields(f.bytes())?));
+    let mut out = Vec::new();
+    for result in pb::all(&body, 1) {
+        let result = pb::fields(result.bytes())?;
+        let status = pb::fields(pb::get(&result, 2).ok_or(Error::Malformed)?.bytes())?;
+        if let Some(f) = pb::get(&status, 1) {
+            return Err(failure(&pb::fields(f.bytes())?));
+        }
+        out.push(
+            pb::get(&status, 2)
+                .ok_or(Error::Malformed)?
+                .bytes()
+                .to_vec(),
+        );
     }
-    Ok(pb::get(&status, 2)
-        .ok_or(Error::Malformed)?
-        .bytes()
-        .to_vec())
+    if out.is_empty() {
+        return Err(Error::Malformed);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -521,6 +601,107 @@ mod tests {
         });
         match c.operate("Device.DHCPv4.Client.1.Renew()", &[]) {
             Err(Error::Usp { code, .. }) => assert_eq!(code, 7022),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn add_all_sends_every_row_in_one_message_and_returns_them_in_order() {
+        let mut c = broker(|ty, request| {
+            assert_eq!(ty, ADD);
+            let add =
+                pb::fields(pb::get(&pb::fields(request).unwrap(), 5).unwrap().bytes()).unwrap();
+            // allow_partial false, which the wire leaves out.
+            assert!(pb::get(&add, 1).is_none_or(|v| v.uint() == 0));
+            let tables: Vec<String> = pb::all(&add, 2)
+                .map(|co| {
+                    let co = pb::fields(co.bytes()).unwrap();
+                    pb::get(&co, 1).unwrap().str().to_string()
+                })
+                .collect();
+            assert_eq!(tables, ["Device.X.", "Device.Y."]);
+            let body = response(5, |a| {
+                for (req, made) in [("Device.X.", "Device.X.4."), ("Device.Y.", "Device.Y.1.")] {
+                    a.msg(1, |cor| {
+                        cor.str(1, req).msg(2, |st| {
+                            st.msg(2, |ok| {
+                                ok.str(1, made);
+                            });
+                        });
+                    });
+                }
+            });
+            (ADD + 1, body)
+        });
+        let made = c
+            .add_all(&[("Device.X.", &[("Alias", "a")]), ("Device.Y.", &[])])
+            .unwrap();
+        assert_eq!(made, ["Device.X.4.", "Device.Y.1."]);
+    }
+
+    #[test]
+    fn add_each_reports_every_row_on_its_own() {
+        let mut c = broker(|ty, request| {
+            assert_eq!(ty, ADD);
+            let add =
+                pb::fields(pb::get(&pb::fields(request).unwrap(), 5).unwrap().bytes()).unwrap();
+            assert_eq!(pb::get(&add, 1).unwrap().uint(), 1, "allow_partial");
+            let body = response(5, |a| {
+                a.msg(1, |cor| {
+                    cor.str(1, "Device.X.").msg(2, |st| {
+                        st.msg(2, |ok| {
+                            ok.str(1, "Device.X.7.");
+                        });
+                    });
+                });
+                a.msg(1, |cor| {
+                    cor.str(1, "Device.X.").msg(2, |st| {
+                        st.msg(1, |f| {
+                            f.fixed32(1, 7004).str(2, "not in the schema");
+                        });
+                    });
+                });
+            });
+            (ADD + 1, body)
+        });
+        let rows = c
+            .add_each(&[("Device.X.", &[("A", "1")]), ("Device.X.", &[("B", "2")])])
+            .unwrap();
+        assert_eq!(rows[0].as_deref().unwrap(), "Device.X.7.");
+        match &rows[1] {
+            Err(Error::Usp { code, .. }) => assert_eq!(*code, 7004),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_all_fails_whole_on_any_failure() {
+        let mut c = broker(|ty, request| {
+            assert_eq!(ty, SET);
+            let set =
+                pb::fields(pb::get(&pb::fields(request).unwrap(), 4).unwrap().bytes()).unwrap();
+            assert_eq!(pb::all(&set, 2).count(), 2);
+            let body = response(4, |s| {
+                s.msg(1, |r| {
+                    r.str(1, "Device.X.1.").msg(2, |st| {
+                        st.msg(2, |_| {});
+                    });
+                });
+                s.msg(1, |r| {
+                    r.str(1, "Device.X.2.").msg(2, |st| {
+                        st.msg(1, |f| {
+                            f.fixed32(1, 7012).str(2, "invalid value");
+                        });
+                    });
+                });
+            });
+            (SET + 1, body)
+        });
+        match c.set_all(&[
+            ("Device.X.1.", &[("A", "1")]),
+            ("Device.X.2.", &[("A", "x")]),
+        ]) {
+            Err(Error::Usp { code, .. }) => assert_eq!(code, 7012),
             other => panic!("{other:?}"),
         }
     }

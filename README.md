@@ -138,7 +138,14 @@ gateway.delete(&[&row])?;
 gateway.operate("Device.DHCPv4.Client.1.Renew()", &[])?;
 ```
 
-`get`, `set`, `add`, `delete` and `operate`, one request at a time.
+`get`, `set`, `add`, `delete` and `operate`. A gateway applies each
+message as one change, and some rebuild a whole service for it: the
+iopsys stack reloads its firewall for every message that touches a rule,
+for about eight seconds. So a list goes in one message: `set_all` and
+`add_all` change many objects, all or none, and `delete` removes many
+rows. `add_each` adds rows one by one within one message, for when the
+firmware may refuse some of them and the rest should still go in; it
+returns each row's path or why it was refused.
 `operate` waits for the command's result; for a command the gateway runs
 asynchronously that is only that it started. What a client
 may read or write is the gateway's decision, so a path can come back
@@ -187,6 +194,12 @@ Against obuspa as the Broker, in the
   on RDK-B 2026Q1: `Device.DHCPv4.Client.1.Renew()` refused as not in
   that firmware's schema, returned as an error, and the app's fallback
   Set of the older `Renew` parameter accepted.
+
+- The client's batches, in
+  [app-sample-dns-filter](https://github.com/cpecontainers/app-sample-dns-filter):
+  17 firewall rules in one `add_all` on OpenWrt 24.10.8 with the iopsys
+  stack (one firewall reload, 8.0s, where a row a message took 36
+  reloads), on prplOS 5.2.1, and as RDK-B 2026Q1 parental control rows.
 
 Nothing here has run against another Broker.
 
