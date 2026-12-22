@@ -111,6 +111,12 @@ The app reads and writes the tree by path, and may write what a
 Controller may not: read-only parameters and rows of read-only tables.
 `Tree::generation` changes with every change a Controller makes.
 
+`Tree::persist` keeps what Controllers wrote in a file and reads it back
+when the app starts, so a restart does not lose it: writable parameters
+and the rows of tables a Controller can add to, with their instance
+numbers. What the app sets itself is not kept. A runtime that replaces
+the container on an update needs the file on storage that outlives it.
+
 Controllers subscribed to ObjectCreation or ObjectDeletion on a table
 are notified when a Controller adds or deletes a row, and when the app
 calls `created` or `deleted`. Either kind of Service sends events with
