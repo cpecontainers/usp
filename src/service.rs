@@ -24,7 +24,7 @@ use crate::{message, record, uds};
 use sealed::Backend;
 use std::io;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -435,7 +435,8 @@ pub struct Service<B> {
     backend: B,
     link: Mutex<Option<Link>>,
     subs: Mutex<Vec<Sub>>,
-    next_id: AtomicU64,
+    // 32 bits: 32-bit MIPS has no 64-bit atomics. It only numbers messages.
+    next_id: AtomicU32,
 }
 
 /// Starts a Service for one object of the app's [`Model`], on its own
@@ -474,7 +475,7 @@ fn spawn<B: Backend>(backend: B, socket: Option<String>) -> Arc<Service<B>> {
         backend,
         link: Mutex::new(None),
         subs: Mutex::new(Vec::new()),
-        next_id: AtomicU64::new(1),
+        next_id: AtomicU32::new(1),
     });
     let t = s.clone();
     thread::Builder::new()
@@ -1158,7 +1159,7 @@ mod tests {
             backend,
             link: Mutex::new(None),
             subs: Mutex::new(Vec::new()),
-            next_id: AtomicU64::new(1),
+            next_id: AtomicU32::new(1),
         }
     }
 
