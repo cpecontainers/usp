@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/cpecontainers/usp/compare/v0.5.0...v0.5.1) (2026-12-22)
+
+
+### Fixed
+
+* **service:** build for 32-bit MIPS, which has no 64-bit atomics ([#13](https://github.com/cpecontainers/usp/issues/13)) ([fb65d71](https://github.com/cpecontainers/usp/commit/fb65d71cbea54d7caf0765f96fb085da6e72b3f0))
+
 ## [0.5.0](https://github.com/cpecontainers/usp/compare/v0.4.0...v0.5.0) (2026-12-22)
 
 
